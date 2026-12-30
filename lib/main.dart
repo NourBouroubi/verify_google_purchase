@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:dart_appwrite/dart_appwrite.dart';
 import 'package:http/http.dart' as http;
 import 'package:dart_appwrite/models.dart' show Document;
@@ -45,13 +46,13 @@ Client _adminClient() {
     ..setKey(apiKey!);
 }
 
-/// Where the catalogue lives, so a sale's price comes from the book itself.
-final String storeBooksCol =
-    Platform.environment['STORE_BOOKS_COLLECTION'] ?? 'store_books_table';
-
 /// The sales ledger.
 final String transactionsCol =
     Platform.environment['TRANSACTIONS_COLLECTION'] ?? 'transactions_table';
+
+/// Google's two doors, so that a test can stand in for them.
+var askGoogle = _verifyWithGooglePlay;
+var useUp = _acknowledgePurchase;
 
 Future<dynamic> main(final context) async {
   // Validate environment
@@ -84,8 +85,6 @@ Future<dynamic> main(final context) async {
       data = Map<String, dynamic>.from(body);
     }
 
-    context.log('📦 Payload: ${jsonEncode(data)}');
-
     // Check if this is an RTDN (Real-Time Developer Notification) from Pub/Sub
     final actionType = (data['action_type'] ?? '').toString();
     if (actionType == 'rtdn' || data.containsKey('message')) {
@@ -96,7 +95,6 @@ Future<dynamic> main(final context) async {
     final purchaseToken = (data['purchase_token'] ?? '').toString().trim();
     final productId = (data['product_id'] ?? '').toString().trim();
     final bookId = (data['book_id'] ?? '').toString().trim();
-    final libraryIds = _parseStringList(data['library_ids']);
     final jwt = (data['jwt'] ?? '').toString().trim();
 
     // Present when this purchase is paying for a gift. Only the id crosses
@@ -132,148 +130,168 @@ Future<dynamic> main(final context) async {
 
     // Step 1: Verify purchase with Google Play Developer API
     context.log('🔍 Verifying purchase with Google Play API...');
-    bool isGoogleVerified = false;
-
-    final verificationResult = await _verifyWithGooglePlay(
+    final checked = await askGoogle(
       context,
       purchaseToken: purchaseToken,
       productId: productId,
     );
-
-    if (verificationResult['valid'] == true) {
-      isGoogleVerified = true;
-      context.log('✅ Purchase verified with Google Play');
-    } else {
-      final reason = (verificationResult['reason'] ?? 'unknown').toString();
-      context.log('⚠️ Google API verification returned: $reason');
-
-      // Determine if this is a server-side permission/config issue (401/403)
-      // vs an actual invalid purchase (e.g., cancelled, invalid token).
-      final isPermissionError = reason.contains('401') ||
-          reason.contains('403') ||
-          reason.contains('permissionDenied') ||
-          reason.contains('insufficient');
-
-      if (isPermissionError) {
-        // 401/403 = OUR service account lacks Play Console permissions.
-        // The user IS authenticated (JWT verified above), and Google Play
-        // already charged them. Blocking the book here would mean:
-        //   - User paid money but got nothing
-        //   - We can't refund programmatically (no API access!)
-        // So we grant the book with a warning in logs.
-        context
-            .log('⚠️ FALLBACK: Granting book despite 401/403 because user is '
-                'JWT-verified and Google already charged them. '
-                'Fix: Google Play Console → Setup → API access.');
-      } else {
-        // Genuine verification failure (cancelled, invalid token, etc.)
-        context.error('❌ Purchase verification failed: $reason');
-        return context.res.json({
-          'success': false,
-          'error': 'Purchase verification failed',
-          'reason': reason,
-        }, 403);
-      }
-    }
-
-    // Additional security: verify purchase token is non-trivial
-    if (purchaseToken.length < 20) {
-      context.error('❌ Suspicious purchase token (too short)');
+    if (checked['valid'] != true) {
+      final reason = '${checked['reason']}';
+      context.error('❌ Purchase not verified: $reason');
+      // Nothing is ever delivered on trust. When it is our side that failed
+      // (Google unreachable, our access refused) the answer is 503: the app
+      // keeps the purchase and asks again, and Google returns the money of
+      // one that is never acknowledged.
+      final ours = checked['ours'] == true;
       return context.res.json({
         'success': false,
-        'error': 'Invalid purchase token',
+        'error': ours ? 'try_again' : 'Purchase verification failed',
+      }, ours ? 503 : 403);
+    }
+    final purchase = checked['purchaseData'] as Map<String, dynamic>;
+
+    // The app names the buyer to Google when the purchase starts. Older
+    // versions did not, so only a wrong name is refused.
+    final buyer = '${purchase['obfuscatedExternalAccountId'] ?? ''}';
+    if (buyer.isNotEmpty && buyer != buyerMark(userId)) {
+      context.error('❌ This purchase was made by somebody else');
+      return context.res.json({
+        'success': false,
+        'error': 'not_your_purchase',
       }, 403);
     }
 
-    // Step 2: Verify the book exists in the store
-    final adminDatabases = Databases(_adminClient());
-    context.log(
-        '📖 Looking up book: dbId=$dbId, collection=$storeCol, bookId=$bookId');
-    try {
-      final bookDoc = await adminDatabases.getDocument(
-        databaseId: dbId!,
-        collectionId: storeCol!,
-        documentId: bookId,
-      );
-      context.log('📖 Found book: ${bookDoc.data['title'] ?? bookId}');
-    } catch (e) {
-      context.error('❌ Book not found: $bookId (db=$dbId, col=$storeCol)');
-      context.error('❌ Error details: $e');
+    final db = Databases(_adminClient());
 
-      // Don't block the purchase — the book ID comes from our own app,
-      // the user already paid, and the purchase is Google-verified.
-      // Log the error but still grant the book to the library.
-      context.log('⚠️ Proceeding to grant book despite lookup failure');
-    }
-
-    // Step 3: Deliver what was bought.
-    //
-    // A gift goes to its recipient rather than to the buyer, and is settled
-    // against its own document -- which is also where the price is checked,
-    // since a Play product is a tier rather than an amount and a cheap tier
-    // must not be able to pay for an expensive book.
+    // Step 2: What is being paid for, and is this its price?
+    Document? gift;
     if (giftId.isNotEmpty) {
-      final outcome = await _settleGift(
-        context,
-        adminDatabases: adminDatabases,
-        giftId: giftId,
-        payerId: userId,
-        productId: productId,
-      );
-
-      if (outcome != null) {
-        // Refused before anything was delivered. The purchase is left
-        // unacknowledged on Google's side so it can be refunded or retried
-        // rather than silently consumed.
+      try {
+        gift = await db.getDocument(
+          databaseId: dbId!,
+          collectionId: Platform.environment['DB_GIFTS'] ?? 'gifts',
+          documentId: giftId,
+        );
+      } on AppwriteException catch (e) {
+        if (e.code != 404) rethrow;
         return context.res.json({
           'success': false,
-          'error': outcome,
+          'error': 'gift_not_found',
         }, 403);
       }
+    }
+    final wanted = gift == null ? bookId : _extractBookId(gift.data['book_id']);
+    final Document book;
+    try {
+      book = await db.getDocument(
+        databaseId: dbId!,
+        collectionId: storeCol!,
+        documentId: wanted ?? '',
+      );
+    } on AppwriteException catch (e) {
+      if (e.code != 404) rethrow;
+      context.error('❌ Book not found: $wanted');
+      return context.res.json({
+        'success': false,
+        'error': 'book_not_found',
+      }, 404);
+    }
+    final price = _intOf(book.data['price']);
+    // A gift has its own price check, against what it cost when it was made.
+    if (gift == null &&
+        !productPays(
+          productId,
+          price: price,
+          ownProduct: '${book.data['google_play_product_id'] ?? ''}',
+        )) {
+      context.error('❌ $productId does not pay for $wanted ($price DZD)');
+      return context.res.json({
+        'success': false,
+        'error': 'wrong_price_tier',
+      }, 403);
+    }
 
-      if (isGoogleVerified) {
-        await _acknowledgePurchase(
-          context,
-          purchaseToken: purchaseToken,
-          productId: productId,
+    // Step 3: One purchase pays once.
+    final claim = claimId(purchaseToken, gift: gift != null);
+    final fresh = await _claim(
+      context,
+      db,
+      id: claim,
+      userId: userId,
+      bookId: book.$id,
+      price: gift == null ? price : _intOf(gift.data['price']),
+    );
+    if (fresh == null) {
+      return context.res.json({'success': false, 'error': 'already_used'}, 409);
+    }
+    Future<dynamic> refuse(String error, int code) async {
+      if (fresh) {
+        await db.deleteDocument(
+          databaseId: dbId!,
+          collectionId: transactionsCol,
+          documentId: claim,
         );
       }
-
-      return context.res.json({
-        'success': true,
-        'message': 'Gift paid for and delivered',
-        'google_verified': isGoogleVerified,
-        'gift_id': giftId,
-      });
+      return context.res.json({'success': false, 'error': error}, code);
     }
 
-    await _grantBookToLibrary(
-      context,
-      adminDatabases: adminDatabases,
-      userId: userId,
-      bookId: bookId,
-    );
+    // The same purchase must not pay for a gift and for one's own copy. Each
+    // claims first and looks after, so two at once cannot both get through.
+    if (await _exists(db, claimId(purchaseToken, gift: gift == null))) {
+      context.error('❌ This purchase already paid for something else');
+      return await refuse('already_used', 409);
+    }
+    // Used up before claims were written: it paid for something back then.
+    if (fresh && _intOf(purchase['consumptionState']) == 1) {
+      context.error('❌ This purchase was already used up');
+      return await refuse('already_used', 409);
+    }
 
-    // Step 4: Acknowledge the purchase (mark as consumed on Google's side)
-    // Only attempt if Google API verification succeeded — otherwise this
-    // will also fail with the same 401.
-    if (isGoogleVerified) {
-      await _acknowledgePurchase(
-        context,
-        purchaseToken: purchaseToken,
-        productId: productId,
-      );
-      context.log('✅ Book granted and purchase acknowledged on Google');
+    // Step 4: Deliver it.
+    if (gift != null) {
+      if (!fresh && gift.data['status'] == 'pending_payment') {
+        // Same buyer, same book, but another gift.
+        context.error('❌ This purchase already paid for another gift');
+        return context.res.json({
+          'success': false,
+          'error': 'already_used',
+        }, 409);
+      }
+      final String? outcome;
+      try {
+        outcome = await _settleGift(
+          context,
+          adminDatabases: db,
+          giftId: giftId,
+          payerId: userId,
+          productId: productId,
+        );
+      } catch (e) {
+        context.error('❌ Gift not delivered: $e');
+        return await refuse('try_again', 503);
+      }
+      if (outcome != null) return await refuse(outcome, 403);
     } else {
-      context.log(
-          '⚠️ Book granted. Skipping server-side acknowledge (API permission '
-          'issue). The app will consume it locally via consumePurchase().');
+      await _grantBookToLibrary(
+        context,
+        adminDatabases: db,
+        userId: userId,
+        bookId: bookId,
+      );
     }
 
+    // Step 5: Use it up on Google's side, so the same product can be bought
+    // again for another book.
+    await useUp(
+      context,
+      purchaseToken: purchaseToken,
+      productId: productId,
+    );
     return context.res.json({
       'success': true,
-      'message': 'Purchase verified and book granted',
-      'google_verified': isGoogleVerified,
+      'message': 'Purchase verified and delivered',
+      'google_verified': true,
+      if (gift != null) 'gift_id': giftId,
     });
   } catch (e, stackTrace) {
     context.error('❌ Error: $e');
@@ -398,16 +416,6 @@ Future<String?> _settleGift(
 
   context.log('🎁 Gift $giftId delivered');
 
-  // A gift is a sale like any other, and it is recorded against whoever paid
-  // for it. Without this the ledger would show gift revenue as nothing at
-  // all, because the gift path never reaches _grantBookToLibrary.
-  await _recordSale(
-    context,
-    adminDatabases: adminDatabases,
-    userId: senderId,
-    bookId: gift.data['book_id']?.toString() ?? '',
-  );
-
   // One channel each: a push for an account, an email for somebody who does
   // not have one yet and could not otherwise be reached.
   if (recipientId == null || recipientId.isEmpty) {
@@ -485,8 +493,8 @@ Future<Map<String, dynamic>> _verifyWithGooglePlay(
       final url = Uri.parse(
         'https://androidpublisher.googleapis.com/androidpublisher/v3'
         '/applications/$packageName'
-        '/purchases/products/$productId'
-        '/tokens/$purchaseToken',
+        '/purchases/products/${Uri.encodeComponent(productId)}'
+        '/tokens/${Uri.encodeComponent(purchaseToken)}',
       );
 
       final response = await httpClient.get(url);
@@ -498,6 +506,10 @@ Future<Map<String, dynamic>> _verifyWithGooglePlay(
         return {
           'valid': false,
           'reason': 'Google API returned ${response.statusCode}',
+          'ours': response.statusCode == 401 ||
+              response.statusCode == 403 ||
+              response.statusCode == 429 ||
+              response.statusCode >= 500,
         };
       }
 
@@ -532,6 +544,7 @@ Future<Map<String, dynamic>> _verifyWithGooglePlay(
     return {
       'valid': false,
       'reason': 'Verification request failed: $e',
+      'ours': true,
     };
   }
 }
@@ -558,8 +571,8 @@ Future<void> _acknowledgePurchase(
       final url = Uri.parse(
         'https://androidpublisher.googleapis.com/androidpublisher/v3'
         '/applications/$packageName'
-        '/purchases/products/$productId'
-        '/tokens/$purchaseToken:consume',
+        '/purchases/products/${Uri.encodeComponent(productId)}'
+        '/tokens/${Uri.encodeComponent(purchaseToken)}:consume',
       );
 
       final response = await httpClient.post(url);
@@ -618,69 +631,90 @@ Future<void> _grantBookToLibrary(
   );
 
   context.log('✅ Book added. New total: ${normalizedBookIds.length}');
-
-  await _recordSale(
-    context,
-    adminDatabases: adminDatabases,
-    userId: userId,
-    bookId: bookId,
-  );
 }
 
-/// Writes the sale to transactions_table.
-///
-/// Called only after Google has verified the purchase and only when the book
-/// was actually new to the library, so a repeated verification of the same
-/// purchase cannot double-count it.
-///
-/// The price is read from the book itself rather than taken from the client,
-/// which could claim anything. A free book records nothing: it is not a sale,
-/// and letting it into the ledger is what made every free download look like
-/// revenue.
-///
-/// Failure here is logged and swallowed. The reader has paid and has their
-/// book; losing one bookkeeping row must never undo that.
-Future<void> _recordSale(
-  final context, {
-  required Databases adminDatabases,
+/// The ledger row of a purchase: named after its token, so there can only be
+/// one, whoever sends the token and however often.
+String claimId(String purchaseToken, {required bool gift}) =>
+    '${gift ? 'gpg' : 'gpa'}_'
+    '${sha256.convert(utf8.encode(purchaseToken)).toString().substring(0, 32)}';
+
+/// How the app names a buyer to Google. Must stay in step with
+/// `GoogleBillingService.buyerMark` in the app.
+String buyerMark(String userId) =>
+    sha256.convert(utf8.encode('ahmar-play:$userId')).toString();
+
+/// Whether [productId] is enough for a book of [price] DZD. A dearer tier is
+/// accepted: the price may have come down while the reader was paying.
+bool productPays(
+  String productId, {
+  required int price,
+  String ownProduct = '',
+}) {
+  if (ownProduct.isNotEmpty && productId == ownProduct) return true;
+  final tier = _productIdForPrice(price);
+  if (tier == null) return true;
+  int of(String id) =>
+      int.tryParse(RegExp(r'^book_tier_(\d)$').firstMatch(id)?.group(1) ?? '') ??
+      0;
+  return of(productId) >= of(tier);
+}
+
+int _intOf(dynamic v) => v is num ? v.toInt() : int.tryParse('${v ?? ''}') ?? 0;
+
+/// Writes the sale. True: this is the first time. False: the same reader asks
+/// again for the same book, after a lost answer. Null: it paid for something
+/// else already.
+Future<bool?> _claim(
+  final context,
+  Databases db, {
+  required String id,
   required String userId,
   required String bookId,
+  required int price,
 }) async {
   try {
-    final book = await adminDatabases.getDocument(
-      databaseId: dbId!,
-      collectionId: storeBooksCol,
-      documentId: bookId,
-    );
-
-    final rawPrice = book.data['price'];
-    final price = rawPrice is num
-        ? rawPrice.toInt()
-        : int.tryParse('${rawPrice ?? ''}') ?? 0;
-
-    if (price <= 0) {
-      context.log('ℹ️ Free book — nothing to record as a sale.');
-      return;
-    }
-
-    await adminDatabases.createDocument(
+    await db.createDocument(
       databaseId: dbId!,
       collectionId: transactionsCol,
-      documentId: ID.unique(),
+      documentId: id,
       data: <String, dynamic>{
         'user_id': userId,
-        // A relationship attribute, so it takes a list of ids. Passing the
-        // bare id is refused with relationship_value_invalid, which is what
-        // kept every sale out of the ledger.
+        // A relationship attribute, so it takes a list of ids.
         'book_id': <String>[bookId],
         'total_price': price,
         'status': 'completed',
       },
     );
+    context.log('💰 Sale recorded as $id ($price DZD)');
+    return true;
+  } on AppwriteException catch (e) {
+    if (e.code != 409) rethrow;
+    final prior = await db.getDocument(
+      databaseId: dbId!,
+      collectionId: transactionsCol,
+      documentId: id,
+    );
+    final books = (prior.data['book_id'] as List? ?? const [])
+        .map(_extractBookId)
+        .toSet();
+    if (prior.data['user_id'] == userId && books.contains(bookId)) return false;
+    context.error('❌ $id already paid for $books');
+    return null;
+  }
+}
 
-    context.log('💰 Sale recorded: $bookId for $price');
-  } catch (e) {
-    context.error('⚠️ Could not record the sale (the book was still granted): $e');
+Future<bool> _exists(Databases db, String id) async {
+  try {
+    await db.getDocument(
+      databaseId: dbId!,
+      collectionId: transactionsCol,
+      documentId: id,
+    );
+    return true;
+  } on AppwriteException catch (e) {
+    if (e.code == 404) return false;
+    rethrow;
   }
 }
 
@@ -830,21 +864,6 @@ String? _extractBookId(dynamic item) {
   return null;
 }
 
-/// Parse dynamic to List<String>
-List<String> _parseStringList(dynamic value) {
-  if (value == null) return [];
-  if (value is List) return value.map((e) => e.toString()).toList();
-  if (value is String) {
-    try {
-      final parsed = jsonDecode(value) as List;
-      return parsed.map((e) => e.toString()).toList();
-    } catch (_) {
-      return [];
-    }
-  }
-  return [];
-}
-
 /// Emails the recipient their gift link.
 ///
 /// Only for somebody who has no account yet. A recipient who already has one
@@ -946,4 +965,4 @@ String _escapeHtml(String value) => value
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-    .replaceAll('\"', '&quot;');
+    .replaceAll('"', '&quot;');
